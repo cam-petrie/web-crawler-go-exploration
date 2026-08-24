@@ -1,25 +1,30 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/net/html"
 )
 
-// SafeVisited handles thread-safe tracking of visited URLs
+// CrawlJob represents a URL and its depth in the crawl tree
+type CrawlJob struct {
+	URL   string
+	Depth int
+}
+
 type SafeVisited struct {
 	mu      sync.Mutex
 	visited map[string]bool
 }
 
-// Visit checks if a URL was seen, and marks it visited if not.
-// Returns true if the URL was ALREADY visited.
 func (v *SafeVisited) Visit(urlStr string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -31,11 +36,17 @@ func (v *SafeVisited) Visit(urlStr string) bool {
 	return false
 }
 
-func fetch(targetURL string) (io.ReadCloser, error) {
-	// Simple client timeout so workers don't hang indefinitely on slow pages
-	client := http.Client{Timeout: 5 * time.Second}
+func fetch(ctx context.Context, targetURL string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
 
-	resp, err := client.Get(targetURL)
+	// User-Agent header identifies our polite crawler
+	req.Header.Set("User-Agent", "Go-Learning-Crawler/1.0")
+
+	client := http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("GET failed: %w", err)
 	}
@@ -48,7 +59,7 @@ func fetch(targetURL string) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
-func extractLinks(baseURL string, body io.Reader) ([]string, error) {
+func extractLinks(baseURL string, body io.Reader, targetHost string) ([]string, error) {
 	parsedBase, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base URL: %w", err)
@@ -79,8 +90,12 @@ func extractLinks(baseURL string, body io.Reader) ([]string, error) {
 							continue
 						}
 
-						// Restrict to same host domain to prevent crawling the entire web
-						if resolvedURL.Scheme == "https" && resolvedURL.Host == parsedBase.Host {
+						// <-- UPDATE THIS CONDITION HERE -->
+						if (resolvedURL.Scheme == "https" || resolvedURL.Scheme == "http") &&
+							strings.HasSuffix(resolvedURL.Host, targetHost) &&
+							isHTMLTarget(resolvedURL) { // Filter out binary files
+
+							resolvedURL.Fragment = ""
 							links = append(links, resolvedURL.String())
 						}
 					}
@@ -90,64 +105,113 @@ func extractLinks(baseURL string, body io.Reader) ([]string, error) {
 	}
 }
 
-// worker listens on workQueue for URLs, fetches/extracts, and sends new links back to workQueue
-func worker(id int, workQueue chan string, visited *SafeVisited, wg *sync.WaitGroup) {
+func worker(ctx context.Context, id int, workQueue chan CrawlJob, visited *SafeVisited, wg *sync.WaitGroup, rateLimiter <-chan time.Time, maxDepth int, targetHost string) {
 	defer wg.Done()
 
-	for currentURL := range workQueue {
-		fmt.Printf("[Worker %d] Crawling: %s\n", id, currentURL)
+	for {
+		select {
+		case <-ctx.Done():
+			// Context canceled (timeout reached or manual stop)
+			return
 
-		body, err := fetch(currentURL)
-		if err != nil {
-			log.Printf("[Worker %d] Error fetching %s: %v\n", id, currentURL, err)
-			continue
-		}
+		case job, ok := <-workQueue:
+			if !ok {
+				return
+			}
 
-		links, err := extractLinks(currentURL, body)
-		body.Close() // Explicitly close when done processing
-		if err != nil {
-			log.Printf("[Worker %d] Error extracting links from %s: %v\n", id, currentURL, err)
-			continue
-		}
+			// Respect the rate-limiter tick before making requests
+			<-rateLimiter
 
-		// Dispatch discovered links to the queue if not already visited
-		for _, link := range links {
-			if !visited.Visit(link) {
-				wg.Add(1)
-				go func(l string) {
-					workQueue <- l
-				}(link)
+			fmt.Printf("[Worker %d | Depth %d] Crawling: %s\n", id, job.Depth, job.URL)
+
+			body, err := fetch(ctx, job.URL)
+			if err != nil {
+				log.Printf("[Worker %d] Error fetching %s: %v\n", id, job.URL, err)
+				continue
+			}
+
+			links, err := extractLinks(job.URL, body, targetHost)
+			body.Close()
+			if err != nil {
+				log.Printf("[Worker %d] Error extracting links from %s: %v\n", id, job.URL, err)
+				continue
+			}
+
+			// Don't enqueue child links if we've reached max depth level
+			if job.Depth >= maxDepth {
+				continue
+			}
+
+			for _, link := range links {
+				if !visited.Visit(link) {
+					wg.Add(1)
+					go func(l string, d int) {
+						select {
+						case workQueue <- CrawlJob{URL: l, Depth: d}:
+						case <-ctx.Done():
+							wg.Done()
+						}
+					}(link, job.Depth+1)
+				}
 			}
 		}
 	}
 }
 
+// Add this helper function at package level
+func isHTMLTarget(u *url.URL) bool {
+	ignoredExts := []string{".zip", ".tar.gz", ".pkg", ".msi", ".dmg", ".pdf", ".png", ".jpg"}
+	path := strings.ToLower(u.Path)
+	for _, ext := range ignoredExts {
+		if strings.HasSuffix(path, ext) {
+			return false
+		}
+	}
+	return true
+}
+
 func main() {
-	seedURL := "https://golang.org"
-	workerCount := 5 // Number of concurrent worker goroutines
+	seedURL := "https://go.dev"
+	maxDepth := 2
+	workerCount := 5
+
+	// Global timeout for the crawler process
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	parsedSeed, _ := url.Parse(seedURL)
+	targetHost := parsedSeed.Host // Matches "go.dev"
 
 	visited := &SafeVisited{visited: make(map[string]bool)}
-	workQueue := make(chan string, 1000)
+	workQueue := make(chan CrawlJob, 5000)
+
+	// Rate limiter channel: ticks every 100 milliseconds across all workers
+	rateLimiter := time.Tick(100 * time.Millisecond)
 
 	var wg sync.WaitGroup
 
-	// Mark seed URL visited and queue it
 	visited.Visit(seedURL)
 	wg.Add(1)
-	workQueue <- seedURL
+	workQueue <- CrawlJob{URL: seedURL, Depth: 0}
 
-	// Start worker pool
 	for i := 1; i <= workerCount; i++ {
-		go worker(i, workQueue, visited, &wg)
+		go worker(ctx, i, workQueue, visited, &wg, rateLimiter, maxDepth, targetHost)
 	}
 
-	// Wait in a separate goroutine for all work to finish, then close channel
+	// Monitor work completion in background
+	done := make(chan struct{})
 	go func() {
 		wg.Wait()
-		close(workQueue)
+		close(done)
 	}()
 
-	// Block main until workQueue is closed and drained
-	<-workQueue
-	fmt.Printf("\nDone! Discovered and crawled %d unique pages.\n", len(visited.visited))
+	select {
+	case <-done:
+		fmt.Println("\nFinished crawling all queued links within depth limit!")
+	case <-ctx.Done():
+		fmt.Println("\nReached overall context timeout (30s limit). Shutting down workers.")
+	}
+
+	close(workQueue)
+	fmt.Printf("Total unique pages tracked: %d\n", len(visited.visited))
 }

@@ -13,3 +13,48 @@ A high-performance, concurrent web crawler built in Go. Featuring thread-safe UR
 ---
 
 ## Architecture Overview
+
+                    [ Seed / Extracted URLs ]
+                                │
+                                ▼
+                     ┌────────────────────┐
+                     │   URL Normalizer   │
+                     └──────────┬─────────┘
+                                │
+                                ▼
+                     ┌────────────────────┐
+                     │    Deduplicator    │ ◄─── (sync.Mutex + map[string]struct{})
+                     └──────────┬─────────┘
+                                │ (If unseen)
+                                ▼
+                     ┌────────────────────┐
+                     │     Work Queue     │ (Buffered Channel)
+                     └──────────┬─────────┘
+                                │
+           ┌────────────────────┼────────────────────┐
+           ▼                    ▼                    ▼
+  ┌────────────────┐   ┌────────────────┐   ┌────────────────┐
+  │    Worker 1    │   │    Worker 2    │   │    Worker N    │
+  └───────┬────────┘   └───────┬────────┘   └───────┬────────┘
+          │                    │                    │
+          └────────────────────┼────────────────────┘
+                               │
+                               ▼
+                     ┌────────────────────┐
+                     │ Rate Limiter / HTTP│
+                     └────────────────────┘
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- **Go:** 1.20 or later
+
+### Installation
+
+1. Clone the repository:
+   ```bash
+   git clone [https://github.com/your-username/go-web-crawler.git](https://github.com/your-username/go-web-crawler.git)
+   cd go-web-crawler
